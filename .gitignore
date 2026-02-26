@@ -29,6 +29,7 @@ ENV/
 .vscode/
 
 # IDE
+.cursor/
 .idea/
 *.swp
 *.swo
