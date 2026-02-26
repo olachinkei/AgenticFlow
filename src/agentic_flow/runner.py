@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .agent import current_handler, current_session
+from .observability import get_observability_adapter
 from .types import Handler
 
 if TYPE_CHECKING:
@@ -121,6 +122,10 @@ class Runner:
 
     async def __call__(self, user_message: str) -> Any:
         """Execute flow with user message."""
+        adapter = get_observability_adapter()
+        flow_name = getattr(self.flow, "__name__", type(self.flow).__name__)
+        session_id = getattr(self.session, "session_id", None)
+
         session_token = None
         if self.session is not None:
             session_token = current_session.set(self.session)
@@ -130,7 +135,21 @@ class Runner:
             handler_token = current_handler.set(self.handler)
 
         try:
-            return await self.flow(user_message)
+            with adapter.span(
+                "af.flow.run",
+                **{
+                    "af.flow.name": flow_name,
+                    "af.session.id": session_id,
+                },
+            ) as span:
+                try:
+                    result = await self.flow(user_message)
+                except Exception as exc:
+                    span.finish(status="error", error=exc)
+                    raise
+                else:
+                    span.finish(status="success")
+                    return result
         finally:
             if handler_token is not None:
                 current_handler.reset(handler_token)

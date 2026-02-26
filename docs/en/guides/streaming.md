@@ -269,3 +269,5 @@ if __name__ == "__main__":
 :material-arrow-right: **Next**: [CLI Display Patterns](cli-patterns.md) for advanced Rich/terminal UI
 
 :material-arrow-right: **Or**: [ChatKit Integration](chatkit.md) for web UI
+
+:material-arrow-right: **Observability**: [W&B Weave Examples](weave.md) for tracing flow/phase/agent execution

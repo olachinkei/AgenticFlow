@@ -17,12 +17,20 @@ Design:
 
 from __future__ import annotations
 
+import time
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, is_dataclass, replace
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
 
 from agents import Agent as SDKAgent
+from agents import RunConfig
 from agents import Runner
+
+from .observability import (
+    get_observability_adapter,
+    prepare_input_payload,
+    prepare_output_payload,
+)
 
 if TYPE_CHECKING:
     from agents import Session
@@ -164,6 +172,41 @@ class ExecutionSpec(Generic[T]):
         new_kwargs = {**self.run_kwargs, **kwargs}
         return replace(self, run_kwargs=new_kwargs)
 
+    def _default_workflow_name(self) -> str:
+        agent_name = getattr(self.sdk_agent, "name", None)
+        if isinstance(agent_name, str) and agent_name.strip():
+            return f"{agent_name}.run"
+        return "Agent workflow"
+
+    def _resolve_run_config(self) -> Any | None:
+        run_config = self.run_kwargs.get("run_config")
+        workflow_name = self._default_workflow_name()
+
+        if run_config is None:
+            return RunConfig(workflow_name=workflow_name)
+
+        current_name = getattr(run_config, "workflow_name", None)
+        if current_name not in (None, "", "Agent workflow"):
+            return run_config
+
+        # Keep pass-through behavior for unknown config objects.
+        if not is_dataclass(run_config):
+            return run_config
+
+        try:
+            return replace(run_config, workflow_name=workflow_name)
+        except Exception:
+            return run_config
+
+    def _build_runner_kwargs(self, session: Any) -> dict[str, Any]:
+        run_kwargs: dict[str, Any] = {"session": session, **self.run_kwargs}
+        resolved_run_config = self._resolve_run_config()
+        if resolved_run_config is not None:
+            run_kwargs["run_config"] = resolved_run_config
+        if self.max_turns_sdk is not None:
+            run_kwargs["max_turns"] = self.max_turns_sdk
+        return run_kwargs
+
     def __await__(self):
         return self.execute().__await__()
 
@@ -171,40 +214,66 @@ class ExecutionSpec(Generic[T]):
         """Execute the agent call. Returns T (str or Pydantic model)."""
         from .chatkit import current_chatkit_context
 
-        input_data, session = self.resolve_input()
+        adapter = get_observability_adapter()
+        context_resolution = self.resolve_context_resolution()
+        start = time.perf_counter()
 
-        if self.streaming:
-            output = await self.execute_streaming(input_data, session)
-        else:
-            run_kwargs: dict = {"session": session, **self.run_kwargs}
-            if self.max_turns_sdk is not None:
-                run_kwargs["max_turns"] = self.max_turns_sdk
-            result = await Runner.run(self.sdk_agent, input_data, **run_kwargs)
-            output = result.final_output
+        with adapter.span(
+            "af.agent.execute",
+            **self._trace_attrs(context_resolution),
+        ) as trace_span:
+            try:
+                input_preview = prepare_input_payload(self.input)
+                if input_preview is not None:
+                    trace_span.set_attr("inputs.prompt", input_preview)
 
-            # Non-streaming UI: handler (CLI) and ChatKit are mutually exclusive in practice.
-            # ChatKit mode uses run_with_chatkit_context() which ignores Runner.handler.
-            if not self.is_silent:
-                from .types import AgentResult
+                input_data, session = self.resolve_input()
 
-                handler = self.resolve_handler()
-                event = AgentResult(content=output)
+                if self.streaming:
+                    output = await self.execute_streaming(input_data, session, _traced=True)
+                else:
+                    run_kwargs = self._build_runner_kwargs(session)
+                    result = await Runner.run(self.sdk_agent, input_data, **run_kwargs)
+                    output = result.final_output
 
-                if handler:
-                    result = handler(event)
-                    if hasattr(result, "__await__"):
-                        await result
+                    # Non-streaming UI: handler (CLI) and ChatKit are mutually exclusive
+                    # in practice.
+                    # ChatKit mode uses run_with_chatkit_context() which ignores Runner.handler.
+                    if not self.is_silent:
+                        from .types import AgentResult
 
-                chatkit_ctx = current_chatkit_context.get()
-                if chatkit_ctx is not None:
-                    await chatkit_ctx.emit_agent_result(output)
+                        handler = self.resolve_handler()
+                        event = AgentResult(content=output)
 
-        # SDK handles session.add_items() automatically
-        # No manual chat.append() needed
+                        if handler:
+                            result = handler(event)
+                            if hasattr(result, "__await__"):
+                                await result
 
-        return output
+                        chatkit_ctx = current_chatkit_context.get()
+                        if chatkit_ctx is not None:
+                            await chatkit_ctx.emit_agent_result(output)
+            except Exception as exc:
+                elapsed_ms = int((time.perf_counter() - start) * 1000)
+                trace_span.set_attr("af.exec.elapsed_ms", elapsed_ms)
+                trace_span.set_attr("af.exec.status", "error")
+                trace_span.finish(status="error", error=exc)
+                raise
+            else:
+                output_preview = prepare_output_payload(output)
+                if output_preview is not None:
+                    trace_span.set_attr("output.preview", output_preview)
 
-    async def execute_streaming(self, input_data: Any, session: Any) -> T:
+                elapsed_ms = int((time.perf_counter() - start) * 1000)
+                trace_span.set_attr("af.exec.elapsed_ms", elapsed_ms)
+                trace_span.set_attr("af.exec.status", "success")
+                trace_span.finish(status="success")
+
+                # SDK handles session.add_items() automatically
+                # No manual chat.append() needed
+                return output
+
+    async def execute_streaming(self, input_data: Any, session: Any, _traced: bool = False) -> T:
         """Execute with streaming.
 
         When ChatKit context is active, uses ChatKitExecutionContext.execute_spec()
@@ -213,6 +282,42 @@ class ExecutionSpec(Generic[T]):
 
         When is_silent=True, events are not forwarded to handler.
         """
+        if _traced:
+            return await self._execute_streaming_core(input_data, session)
+
+        adapter = get_observability_adapter()
+        context_resolution = self.resolve_context_resolution()
+        start = time.perf_counter()
+
+        with adapter.span(
+            "af.agent.execute",
+            **self._trace_attrs(context_resolution),
+        ) as trace_span:
+            try:
+                input_preview = prepare_input_payload(self.input)
+                if input_preview is not None:
+                    trace_span.set_attr("inputs.prompt", input_preview)
+
+                output = await self._execute_streaming_core(input_data, session)
+            except Exception as exc:
+                elapsed_ms = int((time.perf_counter() - start) * 1000)
+                trace_span.set_attr("af.exec.elapsed_ms", elapsed_ms)
+                trace_span.set_attr("af.exec.status", "error")
+                trace_span.finish(status="error", error=exc)
+                raise
+            else:
+                output_preview = prepare_output_payload(output)
+                if output_preview is not None:
+                    trace_span.set_attr("output.preview", output_preview)
+
+                elapsed_ms = int((time.perf_counter() - start) * 1000)
+                trace_span.set_attr("af.exec.elapsed_ms", elapsed_ms)
+                trace_span.set_attr("af.exec.status", "success")
+                trace_span.finish(status="success")
+                return output
+
+    async def _execute_streaming_core(self, input_data: Any, session: Any) -> T:
+        """Streaming execution core without observability wrapper."""
         from .chatkit import current_chatkit_context
 
         chatkit_ctx = current_chatkit_context.get()
@@ -220,9 +325,7 @@ class ExecutionSpec(Generic[T]):
             return await chatkit_ctx.execute_spec(self)
 
         handler = self.resolve_handler() if not self.is_silent else None
-        run_kwargs: dict = {"session": session, **self.run_kwargs}
-        if self.max_turns_sdk is not None:
-            run_kwargs["max_turns"] = self.max_turns_sdk
+        run_kwargs = self._build_runner_kwargs(session)
         stream = Runner.run_streamed(self.sdk_agent, input_data, **run_kwargs)
 
         async for event in stream.stream_events():
@@ -232,6 +335,42 @@ class ExecutionSpec(Generic[T]):
                     await result
 
         return stream.final_output
+
+    def _trace_attrs(self, context_resolution: str) -> dict[str, Any]:
+        """Build stable trace attributes for execution spans."""
+        model = getattr(self.sdk_agent, "model", None)
+        if model is None or isinstance(model, (str, int, float, bool)):
+            model_value = model
+        else:
+            model_value = str(model)
+
+        return {
+            "af.agent.name": getattr(self.sdk_agent, "name", None),
+            "af.agent.model": model_value,
+            "af.exec.streaming": self.streaming,
+            "af.exec.silent": self.is_silent,
+            "af.exec.isolated": self.is_isolated,
+            "af.exec.max_turns": self.max_turns_sdk,
+            "af.exec.context_resolution": context_resolution,
+        }
+
+    def resolve_context_resolution(self) -> str:
+        """Resolve context path label for observability."""
+        if self.is_isolated:
+            return "isolated"
+
+        if current_phase_session.get() is not None:
+            return "phase_shared"
+
+        from .phase import current_in_phase, current_phase_session_history
+
+        if current_in_phase.get():
+            # If in phase with share_context=False, cached history may be [] but not None.
+            if current_phase_session_history.get() is not None:
+                return "phase_readonly"
+            return "phase_readonly"
+
+        return "global_session"
 
     def resolve_input(self) -> tuple[Any, Any]:
         """Resolve input and session.

@@ -351,6 +351,8 @@ Visit http://localhost:3000
 - **[Concepts](https://daiichisankyo.github.io/AgenticFlow/concepts/)** - Call-Spec Discipline, ExecutionSpec, Phase, Modifiers
 - **[API Reference](https://daiichisankyo.github.io/AgenticFlow/reference/api/)** - Complete API documentation
 - **[Context Resolution](https://daiichisankyo.github.io/AgenticFlow/context-resolution/)** - Advanced context management
+- **[SDK Compatibility](https://daiichisankyo.github.io/AgenticFlow/reference/sdk-compatibility/)** - Version policy and compatibility boundaries
+- **[Changelog](CHANGELOG.md)** - Release notes
 
 For the complete documentation site, visit [https://daiichisankyo.github.io/AgenticFlow/](https://daiichisankyo.github.io/AgenticFlow/)
 

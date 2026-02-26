@@ -20,10 +20,13 @@ load_dotenv(Path(__file__).parent / ".env.local")
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from agentic_flow import Agent, Runner, phase
+from agentic_flow.observability import WeaveConfig, enable_weave
 from pydantic import BaseModel
 from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
+
+enable_weave(WeaveConfig.from_env())
 
 console = Console()
 

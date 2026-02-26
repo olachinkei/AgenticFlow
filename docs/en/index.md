@@ -168,4 +168,5 @@ pip install ds-agentic-flow
 
 - [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/)
 - [ChatKit](https://platform.openai.com/docs/guides/chatkit)
+- [W&B Weave Guide](guides/weave.md)
 

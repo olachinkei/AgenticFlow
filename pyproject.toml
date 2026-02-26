@@ -52,6 +52,7 @@ sample = [
     "pydantic>=2.0",
     "rich>=13.0",
     "textual>=0.89.0",
+    "weave>=0.52.28",
 ]
 
 [tool.ruff]

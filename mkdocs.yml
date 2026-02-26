@@ -97,6 +97,7 @@ nav:
   - Guides:
       - Streaming: guides/streaming.md
       - ChatKit Integration: guides/chatkit.md
+      - W&B Weave Integration: guides/weave.md
       - Structured Output: guides/structured-output.md
       - Testing: guides/testing.md
   - Reference:

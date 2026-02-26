@@ -162,19 +162,38 @@ agent = af.Agent(
 
 AF is tested with:
 
-- `openai-agents` >= 0.1.0
-- `openai-chatkit` >= 0.1.0 (for ChatKit integration)
+- `openai-agents` >= 0.3.2
+- `openai-chatkit` >= 1.4.0, < 2.0 (for ChatKit integration)
 
 For production, pin versions:
 
 ```toml
 [project]
 dependencies = [
-    "agentic-flow>=0.35",
-    "openai-agents==0.1.0",
-    "openai-chatkit==0.1.0",
+    "ds-agentic-flow>=0.36",
+    "openai-agents==0.3.2",
+    "openai-chatkit==1.4.0",
 ]
 ```
+
+## Versioning Policy (Release Planning)
+
+AF follows Semantic Versioning for release planning:
+
+- **Patch**: bug fixes, tests/docs-only updates, and behavior-preserving internal fixes
+- **Minor**: additive, backward-compatible features
+- **Major**: breaking API or behavior changes
+
+Current Weave observability work is planned as a **minor** release target because the feature set is additive and opt-in.
+
+## Backward Compatibility Note (Weave Integration)
+
+The Weave integration is designed to preserve existing behavior by default:
+
+- observability is **disabled by default** (`enabled=False`)
+- no mandatory runtime dependency on Weave (no-op adapter is available)
+- observability failures are isolated (fail-open), so flow execution continues
+- existing `Flow`/`Runner`/`phase` code requires no migration when observability is not enabled
 
 ## Execution-Time Pass-Through
 
@@ -232,7 +251,7 @@ result = await agent("complex task") \
 | AgentHooks | Pass-through | Via af.Agent(hooks=...) |
 | RunHooks | Pass-through | Via RunConfig |
 | Context (DI) | Via `.context()` | |
-| Tracing | SDK default | Disable via RunConfig |
+| Tracing | SDK + optional AF observability | Disable via RunConfig / use no-op adapter |
 | MCP | Pass-through | Via tools parameter |
 
 ---
@@ -250,7 +269,7 @@ Things AF intentionally does not do:
 | Provide default models | Use SDK defaults |
 | Wrap guardrails | Use SDK directly |
 | Wrap hooks | Use SDK directly |
-| Custom tracing | Use SDK tracing |
+| Hard-couple to one tracing backend | Keep observability optional and fail-open |
 
 ## Architecture
 

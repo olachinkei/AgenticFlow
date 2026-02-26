@@ -19,6 +19,7 @@ Workflow Boundary Design:
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Coroutine
 from contextvars import ContextVar
 from datetime import datetime
@@ -36,6 +37,32 @@ if TYPE_CHECKING:
 current_chatkit_context: ContextVar[ChatKitExecutionContext | None] = ContextVar(
     "current_chatkit_context", default=None
 )
+
+
+def _extract_request_correlation_id(context: dict[str, Any]) -> str | None:
+    """Best-effort extraction for request correlation id."""
+    direct_keys = (
+        "request_id",
+        "correlation_id",
+        "x_request_id",
+        "x_correlation_id",
+    )
+    for key in direct_keys:
+        value = context.get(key)
+        if value is not None:
+            return str(value)
+
+    request = context.get("request")
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return None
+
+    header_keys = ("x-request-id", "x-correlation-id", "request-id")
+    for key in header_keys:
+        value = headers.get(key)
+        if value:
+            return str(value)
+    return None
 
 
 class ChatKitExecutionContext:
@@ -208,6 +235,7 @@ async def run_with_chatkit_context(
     from chatkit.agents import AgentContext
 
     from .agent import current_session
+    from .observability import get_observability_adapter
 
     agent_context = AgentContext(thread=thread, store=store, request_context=context)
     ctx = ChatKitExecutionContext(agent_context, store)
@@ -224,31 +252,60 @@ async def run_with_chatkit_context(
     async def get_next_event():
         return await ctx.event_queue.get()
 
+    adapter = get_observability_adapter()
+    request_correlation_id = _extract_request_correlation_id(context)
+    start = time.perf_counter()
+    trace_error: Exception | None = None
+
     try:
-        while not flow_task.done():
-            event_task = asyncio.create_task(get_next_event())
-            done, pending = await asyncio.wait(
-                [flow_task, event_task],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+        with adapter.span(
+            "af.chatkit.run",
+            **{
+                "af.flow.name": getattr(runner.flow, "__name__", "flow"),
+                "af.chatkit.thread_id": thread.id,
+                "af.chatkit.request_id": request_correlation_id,
+            },
+        ) as trace_span:
+            try:
+                while not flow_task.done():
+                    event_task = asyncio.create_task(get_next_event())
+                    done, pending = await asyncio.wait(
+                        [flow_task, event_task],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
 
-            if event_task in done:
-                event = event_task.result()
-                yield event
+                    if event_task in done:
+                        event = event_task.result()
+                        yield event
+                    else:
+                        event_task.cancel()
+                        try:
+                            await event_task
+                        except asyncio.CancelledError:
+                            pass
+
+                while not ctx.event_queue.empty():
+                    event = await ctx.event_queue.get()
+                    yield event
+
+                await flow_task
+            except Exception as exc:
+                trace_error = exc
+                raise
             else:
-                event_task.cancel()
-                try:
-                    await event_task
-                except asyncio.CancelledError:
-                    pass
-
-        while not ctx.event_queue.empty():
-            event = await ctx.event_queue.get()
-            yield event
-
-        await flow_task
+                trace_error = None
+            finally:
+                elapsed_ms = int((time.perf_counter() - start) * 1000)
+                trace_span.set_attr("af.chatkit.elapsed_ms", elapsed_ms)
+                if trace_error is None:
+                    trace_span.set_attr("af.chatkit.status", "success")
+                    trace_span.finish(status="success")
+                else:
+                    trace_span.set_attr("af.chatkit.status", "error")
+                    trace_span.finish(status="error", error=trace_error)
 
     except asyncio.CancelledError:
+        trace_error = asyncio.CancelledError()
         # Client disconnected: cancel flow_task to prevent task leak
         flow_task.cancel()
         try:
@@ -258,6 +315,7 @@ async def run_with_chatkit_context(
         raise
 
     except Exception as e:
+        trace_error = e
         from chatkit.types import (
             AssistantMessageContent,
             AssistantMessageItem,

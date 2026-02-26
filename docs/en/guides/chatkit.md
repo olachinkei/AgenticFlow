@@ -2,6 +2,8 @@
 
 ChatKit provides a web UI for agent conversations. AF integrates with ChatKit through `run_with_chatkit_context`.
 
+:material-arrow-right: Add trace observability with [W&B Weave Examples](weave.md).
+
 ## Overview
 
 ```mermaid
@@ -103,6 +105,19 @@ ChatKit uses "workflows" to group reasoning display. AF manages these automatica
 3. `phase()` end → `close_workflow()` → ends workflow
 
 This ensures each phase gets independent reasoning display.
+
+### Mapping to Weave traces
+
+`run_with_chatkit_context()` emits ChatKit correlation attributes so one ChatKit conversation
+can be traced end-to-end in Weave:
+
+| ChatKit concept | Weave trace attribute |
+| --- | --- |
+| Thread ID | `af.chatkit.thread_id` |
+| Request correlation ID (if present) | `af.chatkit.request_id` |
+| Phase label boundary | `phase(label=...)` -> `emit_phase_label()` -> new workflow boundary |
+
+This mapping keeps phase-level reasoning display in ChatKit aligned with workflow traces.
 
 ## Handler vs ChatKit
 

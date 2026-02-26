@@ -74,5 +74,5 @@ Thumbs.db
 /sample/agentic_transcoder/design_philosophy.md
 /sample/agentic_transcoder/workspace/
 
-# Local draft docs
-/docs/初心者向け教科書.md
+# Developer-only docs
+/doc_for_dev/

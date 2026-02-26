@@ -30,6 +30,7 @@ from .agent import (
     current_session,
 )
 from .chatkit import current_chatkit_context
+from .observability import get_observability_adapter
 from .types import PhaseEnded, PhaseStarted
 
 if TYPE_CHECKING:
@@ -173,83 +174,100 @@ async def phase(
             # On exit: last assistant response -> Session
     """
     start = time.perf_counter()
+    phase_exc: Exception | None = None
+    adapter = get_observability_adapter()
 
-    phase_session: PhaseSession | None = None
-    session_history_token = None
+    with adapter.span(
+        "af.phase",
+        **{
+            "af.phase.label": label,
+            "af.phase.persist": persist,
+            "af.phase.share_context": share_context,
+        },
+    ) as trace_span:
+        phase_session: PhaseSession | None = None
+        session_history_token = None
 
-    if share_context:
-        inherited_history = await get_session_history()
-        phase_session = PhaseSession(label, inherited_history=inherited_history)
-    else:
-        # share_context=False: snapshot Session history at phase start (read-only).
-        # This snapshot is fixed for predictability; concurrent writes are not reflected.
-        cached_history = await get_session_history()
-        session_history_token = current_phase_session_history.set(cached_history)
+        if share_context:
+            inherited_history = await get_session_history()
+            phase_session = PhaseSession(label, inherited_history=inherited_history)
+        else:
+            # share_context=False: snapshot Session history at phase start (read-only).
+            # This snapshot is fixed for predictability; concurrent writes are not reflected.
+            cached_history = await get_session_history()
+            session_history_token = current_phase_session_history.set(cached_history)
 
-    phase_session_token = None
-    if phase_session is not None:
-        phase_session_token = current_phase_session.set(phase_session)
+        phase_session_token = None
+        if phase_session is not None:
+            phase_session_token = current_phase_session.set(phase_session)
 
-    # Mark that we're inside a phase (for share_context=False handling)
-    in_phase_token = current_in_phase.set(True)
+        # Mark that we're inside a phase (for share_context=False handling)
+        in_phase_token = current_in_phase.set(True)
 
-    # Emit PhaseStarted to handler
-    phase_started_event = PhaseStarted(label=label)
-    handler = current_handler.get()
-    if handler is not None:
-        result = handler(phase_started_event)
-        if hasattr(result, "__await__"):
-            await result
-
-    # ChatKit integration: emit phase label to create workflow boundary
-    chatkit_ctx = current_chatkit_context.get()
-    if chatkit_ctx is not None:
-        await chatkit_ctx.emit_phase_label(label)
-
-    try:
-        yield phase_session
-    finally:
-        elapsed_ms = int((time.perf_counter() - start) * 1000)
-
-        # persist=True: write last assistant response to Session
-        # Phase is "internal thinking space" - only the final result is persisted.
-        # User message management is the programmer's responsibility.
-        # Note: reasoning models return [reasoning, message] pairs that must stay together.
-        if persist and phase_session is not None and phase_session.items:
-            session = current_session.get()
-            if session is not None:
-                items = phase_session.items
-                for i in range(len(items) - 1, -1, -1):
-                    item = items[i]
-                    if item.get("role") == "assistant" and item.get("content"):
-                        # Check if preceding item is a reasoning item (required by API)
-                        to_persist = []
-                        if i > 0 and items[i - 1].get("type") == "reasoning":
-                            to_persist.append(items[i - 1])
-                        to_persist.append(item)
-                        try:
-                            await session.add_items(to_persist)
-                        except Exception as e:
-                            logger.warning("Failed to persist phase result to session: %s", e)
-                        break
-
-        # ChatKit integration: close workflow to allow next phase to create new one
-        if chatkit_ctx is not None:
-            await chatkit_ctx.close_workflow()
-
-        # Emit PhaseEnded to handler
-        phase_ended_event = PhaseEnded(label=label, elapsed_ms=elapsed_ms)
+        # Emit PhaseStarted to handler
+        phase_started_event = PhaseStarted(label=label)
+        handler = current_handler.get()
         if handler is not None:
-            result = handler(phase_ended_event)
+            result = handler(phase_started_event)
             if hasattr(result, "__await__"):
                 await result
 
-        # Reset in_phase flag
-        current_in_phase.reset(in_phase_token)
+        # ChatKit integration: emit phase label to create workflow boundary
+        chatkit_ctx = current_chatkit_context.get()
+        if chatkit_ctx is not None:
+            await chatkit_ctx.emit_phase_label(label)
 
-        # Reset cached session history
-        if session_history_token is not None:
-            current_phase_session_history.reset(session_history_token)
+        try:
+            yield phase_session
+        except Exception as exc:
+            phase_exc = exc
+            raise
+        finally:
+            elapsed_ms = int((time.perf_counter() - start) * 1000)
+            trace_span.set_attr("af.phase.elapsed_ms", elapsed_ms)
+            trace_span.set_attr("af.phase.status", "error" if phase_exc else "success")
 
-        if phase_session_token is not None:
-            current_phase_session.reset(phase_session_token)
+            # persist=True: write last assistant response to Session
+            # Phase is "internal thinking space" - only the final result is persisted.
+            # User message management is the programmer's responsibility.
+            # Note: reasoning models return [reasoning, message] pairs that must stay together.
+            if persist and phase_session is not None and phase_session.items:
+                session = current_session.get()
+                if session is not None:
+                    items = phase_session.items
+                    for i in range(len(items) - 1, -1, -1):
+                        item = items[i]
+                        if item.get("role") == "assistant" and item.get("content"):
+                            # Check if preceding item is a reasoning item (required by API)
+                            to_persist = []
+                            if i > 0 and items[i - 1].get("type") == "reasoning":
+                                to_persist.append(items[i - 1])
+                            to_persist.append(item)
+                            try:
+                                await session.add_items(to_persist)
+                            except Exception as e:
+                                logger.warning("Failed to persist phase result to session: %s", e)
+                            break
+
+            # ChatKit integration: close workflow to allow next phase to create new one
+            if chatkit_ctx is not None:
+                await chatkit_ctx.close_workflow()
+
+            # Emit PhaseEnded to handler
+            phase_ended_event = PhaseEnded(label=label, elapsed_ms=elapsed_ms)
+            if handler is not None:
+                result = handler(phase_ended_event)
+                if hasattr(result, "__await__"):
+                    await result
+
+            # Reset in_phase flag
+            current_in_phase.reset(in_phase_token)
+
+            # Reset cached session history
+            if session_history_token is not None:
+                current_phase_session_history.reset(session_history_token)
+
+            if phase_session_token is not None:
+                current_phase_session.reset(phase_session_token)
+
+            trace_span.finish(status="error" if phase_exc else "success", error=phase_exc)

@@ -24,6 +24,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent / "src"))
 
 from agentic_flow import Runner
 from agentic_flow.chatkit import run_with_chatkit_context
+from agentic_flow.observability import WeaveConfig, enable_weave
 from agents import SQLiteSession
 from chatkit.server import ChatKitServer, StreamingResult
 from chatkit.types import (
@@ -37,6 +38,8 @@ from openai.types.responses import ResponseInputContentParam
 
 from .flow import guide_flow
 from .store import DATA_DIR, SQLiteStore
+
+enable_weave(WeaveConfig.from_env())
 
 app = FastAPI(title="AF Guide")
 
